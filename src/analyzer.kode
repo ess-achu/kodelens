@@ -1,0 +1,165 @@
+class FileAnalysis {
+    path: string
+    language: string
+    loc: int
+    blank_lines: int
+    comment_lines: int
+    size_bytes: int
+    todo_count: int
+    imports: [string]
+    error: string = ""
+}
+
+fn detect_language(path: string) -> string {
+    p = path.lower()
+    if p.ends_with(".kode") { return "Kode" }
+    if p.ends_with(".rs") { return "Rust" }
+    if p.ends_with(".go") { return "Go" }
+    if p.ends_with(".py") { return "Python" }
+    if p.ends_with(".ts") or p.ends_with(".tsx") { return "TypeScript" }
+    if p.ends_with(".js") or p.ends_with(".jsx") { return "JavaScript" }
+    if p.ends_with(".c") or p.ends_with(".h") { return "C" }
+    if p.ends_with(".cpp") or p.ends_with(".hpp") { return "C++" }
+    if p.ends_with(".cs") { return "C#" }
+    if p.ends_with(".java") { return "Java" }
+    if p.ends_with(".html") { return "HTML" }
+    if p.ends_with(".css") { return "CSS" }
+    if p.ends_with(".json") { return "JSON" }
+    if p.ends_with(".toml") { return "TOML" }
+    if p.ends_with(".md") { return "Markdown" }
+    return "Other"
+}
+
+fn is_comment_line(trimmed: string, lang: string) -> bool {
+    if lang == "Python" or lang == "TOML" {
+        return trimmed.starts_with("#")
+    }
+    if lang == "Kode" {
+        return trimmed.starts_with("//") or trimmed.starts_with("#")
+    }
+    return trimmed.starts_with("//") or trimmed.starts_with("/*") or trimmed.starts_with("*")
+}
+
+fn extract_import(trimmed: string, lang: string) -> string? {
+    if lang == "Kode" and trimmed.starts_with("import ") {
+        return trimmed.replace("import ", "").trim()
+    }
+    if lang == "Python" and (trimmed.starts_with("import ") or trimmed.starts_with("from ")) {
+        return trimmed
+    }
+    if (lang == "TypeScript" or lang == "JavaScript") and trimmed.starts_with("import ") {
+        return trimmed
+    }
+    if lang == "Rust" and trimmed.starts_with("use ") {
+        return trimmed
+    }
+    if lang == "Go" and trimmed.starts_with("import ") {
+        return trimmed
+    }
+    if (lang == "C" or lang == "C++") and trimmed.starts_with("#include") {
+        return trimmed
+    }
+    if lang == "C#" and trimmed.starts_with("using ") {
+        return trimmed
+    }
+    return none
+}
+
+fn analyze_file(path: string) -> FileAnalysis {
+    lang = detect_language(path)
+    err_msg = ""
+    try {
+        content = fs.read(path)
+        size_bytes = content.size()
+        lines = content.lines()
+
+        loc = 0
+        blank = 0
+        comments = 0
+        todos = 0
+        imports: [string] = []
+
+        for line in lines {
+            trimmed = line.trim()
+            if trimmed.is_empty() {
+                blank += 1
+            } else if is_comment_line(trimmed, lang) {
+                comments += 1
+            } else {
+                loc += 1
+                imp = extract_import(trimmed, lang)
+                if imp != none {
+                    imports.add(imp)
+                }
+            }
+
+            if line.upper().contains("TODO") {
+                todos += 1
+            }
+        }
+
+        return FileAnalysis(
+            path: path,
+            language: lang,
+            loc: loc,
+            blank_lines: blank,
+            comment_lines: comments,
+            size_bytes: size_bytes,
+            todo_count: todos,
+            imports: imports
+        )
+    } catch e {
+        err_msg = e.message
+    }
+
+    empty_imports: [string] = []
+    return FileAnalysis(
+        path: path,
+        language: lang,
+        loc: 0,
+        blank_lines: 0,
+        comment_lines: 0,
+        size_bytes: 0,
+        todo_count: 0,
+        imports: empty_imports,
+        error: err_msg
+    )
+}
+
+fn escape_json(s: string) -> string {
+    out = s.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\n", "\\n")
+    out = out.replace("\r", "\\r")
+    out = out.replace("\t", "\\t")
+    return out
+}
+
+fn analysis_to_json(a: FileAnalysis) -> string {
+    sb = StringBuilder()
+    sb.push("{")
+    sb.push("\"path\":\"${escape_json(a.path)}\",")
+    sb.push("\"language\":\"${escape_json(a.language)}\",")
+    sb.push("\"loc\":${a.loc},")
+    sb.push("\"blank_lines\":${a.blank_lines},")
+    sb.push("\"comment_lines\":${a.comment_lines},")
+    sb.push("\"size_bytes\":${a.size_bytes},")
+    sb.push("\"todo_count\":${a.todo_count},")
+    sb.push("\"error\":\"${escape_json(a.error)}\",")
+    sb.push("\"imports\":[")
+
+    for i, imp in a.imports {
+        if i > 0 {
+            sb.push(",")
+        }
+        sb.push("\"${escape_json(imp)}\"")
+    }
+
+    sb.push("]}")
+    return sb.build()
+}
+
+fn analysis_to_packet(a: FileAnalysis) -> string {
+    json_str = analysis_to_json(a)
+    return "${a.loc}|${a.todo_count}|${a.language}|${json_str}"
+}

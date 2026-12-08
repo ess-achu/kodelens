@@ -1,0 +1,247 @@
+import "analyzer"
+
+fn is_windows() -> bool {
+    os_name = env("OS") ?? ""
+    return os_name == "Windows_NT"
+}
+
+fn excluded_dirs() -> [string] {
+    dirs: [string] = [
+        ".git", "node_modules", "target", "dist", "build", "out",
+        "__pycache__", ".venv", "venv", "bin", "obj", "packages",
+        ".vs", ".nuget", ".next", ".nuxt", ".dart_tool", ".gradle",
+        "vendor", "coverage"
+    ]
+    return dirs
+}
+
+fn is_ignored_file(path: string) -> bool {
+    low = path.lower()
+
+    for dir_name in excluded_dirs() {
+        if low.contains("/${dir_name}/") or low.contains("\\${dir_name}\\") {
+            return true
+        }
+        if low.ends_with("/${dir_name}") or low.ends_with("\\${dir_name}") {
+            return true
+        }
+    }
+
+    ignored_exts: [string] = [
+        ".dll", ".pdb", ".exe", ".so", ".dylib", ".a", ".o", ".lib",
+        ".class", ".jar", ".pyc", ".pyo", ".wasm", ".nupkg", ".cache",
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2",
+        ".ttf", ".eot", ".zip", ".tar", ".gz", ".pdf", ".bin"
+    ]
+    for ext in ignored_exts {
+        if low.ends_with(ext) {
+            return true
+        }
+    }
+
+    return false
+}
+
+fn build_ps_exclude_regex() -> string {
+    sb = StringBuilder()
+    for i, dir_name in excluded_dirs() {
+        if i > 0 {
+            sb.push("|")
+        }
+        sb.push(dir_name.replace(".", "\\."))
+    }
+    return sb.build()
+}
+
+fn list_target_files(root: string) -> [string] {
+    stdout_text = ""
+
+    if is_windows() {
+        safe_root = root.replace("'", "''")
+        pattern = build_ps_exclude_regex()
+        ps_cmd = "if (-not (Test-Path -LiteralPath '${safe_root}')) { Write-Error 'Path not found'; exit 1 }; Get-ChildItem -LiteralPath '${safe_root}' -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '(\\\\|/)(" + pattern + ")(\\\\|/|$)' } | ForEach-Object { $_.FullName }"
+        res = exec("powershell", ["-NoProfile", "-Command", ps_cmd], ".")
+        if res.code != 0 {
+            print("Error walking directory '${root}': ${res.stderr}")
+            exit(1)
+        }
+        stdout_text = res.stdout
+    } else {
+        find_args: [string] = [root, "("]
+        for i, dir_name in excluded_dirs() {
+            if i > 0 {
+                find_args.add("-o")
+            }
+            find_args.add("-name")
+            find_args.add(dir_name)
+        }
+        find_args.add(")")
+        find_args.add("-prune")
+        find_args.add("-o")
+        find_args.add("-type")
+        find_args.add("f")
+        find_args.add("-print")
+
+        res = exec("find", find_args, ".")
+        if res.code != 0 {
+            print("Error walking directory '${root}': ${res.stderr}")
+            exit(1)
+        }
+        stdout_text = res.stdout
+    }
+
+    files: [string] = []
+    for line in stdout_text.lines() {
+        trimmed = line.trim()
+        if not trimmed.is_empty() and not is_ignored_file(trimmed) {
+            files.add(trimmed)
+        }
+    }
+    files.sort()
+    return files
+}
+
+class ScanSummary {
+    files_json: [string]
+    total_loc: int
+    total_todos: int
+    lang_counts: {string: int}
+}
+
+fn worker(jobs: Channel<string>, results: Channel<string>) {
+    while true {
+        try {
+            path = recv(jobs)
+            analysis = analyze_file(path)
+            send(results, analysis_to_packet(analysis))
+        } catch e {
+            // Channel closed and drained
+            break
+        }
+    }
+}
+
+fn record_packet(summary: ScanSummary, packet: string) {
+    s1 = packet.find("|")
+    if s1 < 0 { return }
+    loc_str = packet.slice(0, s1)
+    r1 = packet.slice(s1 + 1, packet.len())
+
+    s2 = r1.find("|")
+    if s2 < 0 { return }
+    todo_str = r1.slice(0, s2)
+    r2 = r1.slice(s2 + 1, r1.len())
+
+    s3 = r2.find("|")
+    if s3 < 0 { return }
+    lang = r2.slice(0, s3)
+    json_str = r2.slice(s3 + 1, r2.len())
+
+    summary.total_loc += loc_str.to_int()
+    summary.total_todos += todo_str.to_int()
+    if summary.lang_counts.has(lang) {
+        summary.lang_counts[lang] = summary.lang_counts[lang] + 1
+    } else {
+        summary.lang_counts[lang] = 1
+    }
+    summary.files_json.add(json_str)
+}
+
+fn scan_directory(root: string) -> ScanSummary {
+    files = list_target_files(root)
+
+    jobs: Channel<string> = channel()
+    results: Channel<string> = channel()
+
+    // Spawn 4 concurrent worker tasks
+    w1 = spawn worker(jobs, results)
+    w2 = spawn worker(jobs, results)
+    w3 = spawn worker(jobs, results)
+    w4 = spawn worker(jobs, results)
+
+    for path in files {
+        send(jobs, path)
+    }
+    close(jobs)
+
+    await w1
+    await w2
+    await w3
+    await w4
+    close(results)
+
+    files_json: [string] = []
+    lang_counts: {string: int} = {}
+    summary = ScanSummary(
+        files_json: files_json,
+        total_loc: 0,
+        total_todos: 0,
+        lang_counts: lang_counts
+    )
+
+    while true {
+        try {
+            packet = recv(results)
+            record_packet(summary, packet)
+        } catch e {
+            break
+        }
+    }
+    return summary
+}
+
+fn get_rss_kb() -> int {
+    if is_windows() {
+        try {
+            res = exec("powershell", ["-NoProfile", "-Command", "[int]((Get-Process -Id (Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId).WorkingSet64 / 1024)"], ".")
+            if res.code == 0 {
+                return res.stdout.trim().to_int()
+            }
+        } catch e {
+            return 0
+        }
+        return 0
+    }
+
+    // Linux: read VmRSS from /proc/self/status
+    try {
+        status = fs.read("/proc/self/status")
+        for line in status.lines() {
+            if line.starts_with("VmRSS:") {
+                cleaned = line.replace("VmRSS:", "").replace("kB", "").trim()
+                return cleaned.to_int()
+            }
+        }
+    } catch e {
+        // Fallback for macOS / non-procfs environments
+    }
+
+    try {
+        res = exec("sh", ["-c", "ps -o rss= -p $$"], ".")
+        if res.code == 0 {
+            return res.stdout.trim().to_int()
+        }
+    } catch e {
+        return 0
+    }
+    return 0
+}
+
+fn summary_to_json(target: string, summary: ScanSummary, elapsed_ms: int, rss_kb: int, binary_label: string) -> string {
+    sb = StringBuilder()
+    escaped_target = escape_json(target)
+    sb.push("{\"target\":\"${escaped_target}\",\"file_count\":${summary.files_json.len()},\"scan_ms\":${elapsed_ms},\"rss_kb\":${rss_kb}")
+    if not binary_label.is_empty() {
+        escaped_label = escape_json(binary_label)
+        sb.push(",\"binary_label\":\"${escaped_label}\"")
+    }
+    sb.push(",\"files\":[")
+    for i, item in summary.files_json {
+        if i > 0 {
+            sb.push(",")
+        }
+        sb.push(item)
+    }
+    sb.push("]}")
+    return sb.build()
+}

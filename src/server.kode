@@ -1,0 +1,90 @@
+import "ai_client"
+import "analyzer"
+import "scanner"
+
+fn target_state_path() -> string {
+    tmp = env("TEMP") ?? env("TMPDIR") ?? "/tmp"
+    if is_windows() {
+        return "${tmp}\\kodelens_server_target.txt"
+    }
+    return "${tmp}/kodelens_server_target.txt"
+}
+
+fn parse_target_from_args() -> string {
+    cli_args = args()
+    expect_port = false
+    for arg in cli_args {
+        if expect_port {
+            expect_port = false
+        } else if arg == "--port" {
+            expect_port = true
+        } else if not arg.starts_with("-") {
+            return arg
+        }
+    }
+    return "."
+}
+
+fn get_server_target() -> string {
+    try {
+        saved = fs.read(target_state_path()).trim()
+        if not saved.is_empty() {
+            return saved
+        }
+    } catch e {
+        // Fall back to CLI args if state file is unavailable
+    }
+    return parse_target_from_args()
+}
+
+fn handle_index(req: Request) -> Response {
+    html = ""
+    try {
+        html = fs.read("web/index.html")
+    } catch e {
+        throw Error(message: "Failed to read web/index.html: ${e.message}", code: 500)
+    }
+    return Response(status: 200, body: html, content_type: "text/html")
+}
+
+fn handle_graph(req: Request) -> Response {
+    target = get_server_target()
+    start_ms = time.now_ms()
+    summary = scan_directory(target)
+    elapsed_ms = time.now_ms() - start_ms
+    rss_kb = get_rss_kb()
+    payload = summary_to_json(target, summary, elapsed_ms, rss_kb, "~454 KB (Kode HTTP)")
+    return Response(status: 200, body: payload, content_type: "application/json")
+}
+
+fn handle_chat(req: Request) -> Response {
+    doc = req.json()
+    if not doc.has("question") {
+        throw Error(message: "Missing 'question'", code: 400)
+    }
+
+    question = doc["question"].as_string().trim()
+    if question.is_empty() {
+        throw Error(message: "Missing 'question'", code: 400)
+    }
+
+    server_target = get_server_target()
+    answer = ask_architect(server_target, question)
+    return Response.json(json.map({"answer": json.string(answer)}))
+}
+
+fn start_server(target: string, port: int) {
+    try {
+        fs.write(target_state_path(), target)
+    } catch e {
+        // Ignore temp write errors; handler falls back to CLI args
+    }
+
+    routes = Router()
+    routes.get("/", handle_index)
+    routes.get("/api/graph", handle_graph)
+    routes.post("/api/chat", handle_chat)
+
+    print("KodeLens Web X-Ray serving '${target}' on http://localhost:${port}")
+    serve(port, routes)
+}

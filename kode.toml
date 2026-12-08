@@ -1,0 +1,4 @@
+[package]
+name = "kodelens"
+version = "0.1.0"
+kode = "0.3"

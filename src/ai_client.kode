@@ -1,0 +1,238 @@
+import "scanner"
+
+class FileContext {
+    path: string
+    language: string
+    loc: int
+    todo_count: int
+    imports_text: string
+    score: int
+}
+
+fn tokenize_question(question: string) -> [string] {
+    cleaned = question.lower()
+    cleaned = cleaned.replace("?", " ")
+    cleaned = cleaned.replace(",", " ")
+    cleaned = cleaned.replace(".", " ")
+    cleaned = cleaned.replace(":", " ")
+    cleaned = cleaned.replace("(", " ")
+    cleaned = cleaned.replace(")", " ")
+    cleaned = cleaned.replace("\"", " ")
+    cleaned = cleaned.replace("'", " ")
+    cleaned = cleaned.replace("/", " ")
+    cleaned = cleaned.replace("\\", " ")
+
+    tokens: [string] = []
+    for part in cleaned.split(" ") {
+        tok = part.trim()
+        if tok.len() >= 2 {
+            tokens.add(tok)
+        }
+    }
+    return tokens
+}
+
+fn score_file(path: string, language: string, imports_text: string, loc: int, tokens: [string]) -> int {
+    p_low = path.lower()
+    i_low = imports_text.lower()
+    l_low = language.lower()
+
+    match_points = 0
+    for tok in tokens {
+        if p_low.contains(tok) {
+            match_points += 10
+        }
+        if i_low.contains(tok) {
+            match_points += 4
+        }
+        if l_low == tok {
+            match_points += 3
+        }
+    }
+    return match_points * 10000 + loc
+}
+
+fn read_snippet(path: string, max_lines: int) -> string {
+    err_msg = ""
+    try {
+        content = fs.read(path)
+        lines = content.lines()
+        sb = StringBuilder()
+        limit = lines.len()
+        if limit > max_lines {
+            limit = max_lines
+        }
+        for i in 0..limit {
+            sb.push("${i + 1}: ${lines[i]}\n")
+        }
+        if lines.len() > max_lines {
+            sb.push("... (truncated, ${lines.len()} total lines)\n")
+        }
+        return sb.build()
+    } catch e {
+        err_msg = e.message
+    }
+    return "[Unable to read file: ${err_msg}]\n"
+}
+
+fn build_codebase_context(target: string, question: string) -> string {
+    summary = scan_directory(target)
+    tokens = tokenize_question(question)
+    files: [FileContext] = []
+
+    for item_json in summary.files_json {
+        try {
+            doc = json.parse(item_json)
+            path = doc["path"].as_string()
+            lang = doc["language"].as_string()
+            loc = doc["loc"].as_int()
+            todos = doc["todo_count"].as_int()
+
+            imp_sb = StringBuilder()
+            imp_list = doc["imports"].as_list()
+            for i, imp_val in imp_list {
+                if i > 0 {
+                    imp_sb.push(", ")
+                }
+                imp_sb.push(imp_val.as_string())
+            }
+            imp_text = imp_sb.build()
+
+            sc = score_file(path, lang, imp_text, loc, tokens)
+            files.add(FileContext(
+                path: path,
+                language: lang,
+                loc: loc,
+                todo_count: todos,
+                imports_text: imp_text,
+                score: sc
+            ))
+        } catch e {
+            // Skip malformed file JSON entries
+        }
+    }
+
+    sb = StringBuilder()
+    sb.push("Target: ${target}\n")
+    sb.push("Files: ${files.len()}, Total LOC: ${summary.total_loc}, Total TODOs: ${summary.total_todos}\n\n")
+    sb.push("## File Overview\n")
+    for f in files {
+        imp_display = f.imports_text
+        if imp_display.is_empty() {
+            imp_display = "none"
+        }
+        sb.push("- ${f.path} [${f.language}] | ${f.loc} LOC | ${f.todo_count} TODOs | imports: ${imp_display}\n")
+    }
+
+    // Pick up to 4 highest-scoring files for code snippets
+    max_snippets = 4
+    if files.len() < max_snippets {
+        max_snippets = files.len()
+    }
+
+    picked: [int] = []
+    sb.push("\n## Key File Snippets\n")
+    for step in 0..max_snippets {
+        best_idx = -1
+        best_score = -1
+        for i, f in files {
+            already = false
+            for p_idx in picked {
+                if p_idx == i {
+                    already = true
+                    break
+                }
+            }
+            if not already and f.score > best_score {
+                best_score = f.score
+                best_idx = i
+            }
+        }
+        if best_idx >= 0 {
+            picked.add(best_idx)
+            chosen = files[best_idx]
+            sb.push("\n### ${chosen.path} (${chosen.language}, ${chosen.loc} LOC)\n")
+            sb.push(read_snippet(chosen.path, 100))
+        }
+    }
+
+    return sb.build()
+}
+
+fn build_prompt(context: string, question: string) -> string {
+    sb = StringBuilder()
+    sb.push("You are KodeLens AI Architect, a concise and accurate software architecture assistant.\n")
+    sb.push("Answer the user's question using the codebase overview and file snippets below. Reference exact file paths and symbols when relevant.\n\n")
+    sb.push("=== CODEBASE CONTEXT ===\n")
+    sb.push(context)
+    sb.push("\n=== QUESTION ===\n")
+    sb.push(question)
+    return sb.build()
+}
+
+fn call_openai_compatible(prompt: string, api_key: string) -> string {
+    url = env("LLM_API_URL") ?? "https://api.openai.com/v1/chat/completions"
+    model = env("LLM_MODEL") ?? "gpt-4o-mini"
+
+    msg_obj = json.object()
+    msg_obj["role"] = json.string("user")
+    msg_obj["content"] = json.string(prompt)
+    msgs: [Json] = [json.map(msg_obj)]
+
+    body_obj = json.object()
+    body_obj["model"] = json.string(model)
+    body_obj["messages"] = json.list(msgs)
+    payload = json.map(body_obj).encode()
+
+    headers: {string: string} = {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer ${api_key}"
+    }
+
+    err_msg = ""
+    try {
+        res = http.request("POST", url, headers, payload)
+        if res.status < 200 or res.status >= 300 {
+            return "LLM API error (HTTP ${res.status}) from ${url}: ${res.body}"
+        }
+        resp_doc = json.parse(res.body)
+        return resp_doc["choices"][0]["message"]["content"].as_string()
+    } catch e {
+        err_msg = e.message
+    }
+    return "Failed to call LLM API at ${url} (model '${model}'): ${err_msg}"
+}
+
+fn call_ollama(prompt: string) -> string {
+    url = env("OLLAMA_URL") ?? "http://localhost:11434/api/generate"
+    model = env("OLLAMA_MODEL") ?? "llama3.2"
+
+    body_obj = json.object()
+    body_obj["model"] = json.string(model)
+    body_obj["prompt"] = json.string(prompt)
+    body_obj["stream"] = json.bool(false)
+    payload = json.map(body_obj).encode()
+
+    err_msg = ""
+    try {
+        res = http.post(url, payload, "application/json")
+        if res.status < 200 or res.status >= 300 {
+            return "Ollama returned HTTP ${res.status} from ${url} (model '${model}'): ${res.body}"
+        }
+        resp_doc = json.parse(res.body)
+        return resp_doc["response"].as_string()
+    } catch e {
+        err_msg = e.message
+    }
+    return "Could not reach local Ollama at ${url} (model '${model}'): ${err_msg}. Ensure Ollama is running (`ollama serve` / `ollama pull ${model}`), or set LLM_API_KEY to use a cloud OpenAI-compatible API."
+}
+
+fn ask_architect(target: string, question: string) -> string {
+    context = build_codebase_context(target, question)
+    prompt = build_prompt(context, question)
+    api_key = env("LLM_API_KEY") ?? ""
+    if api_key != "" {
+        return call_openai_compatible(prompt, api_key)
+    }
+    return call_ollama(prompt)
+}

@@ -1,0 +1,80 @@
+import "scanner"
+import "server"
+
+fn print_usage() {
+    print("KodeLens - Parallel Codebase Scanner & AI Architect")
+    print("Usage: kodelens [target_dir] [--json] [--serve] [--port <N>]")
+}
+
+fn main() {
+    cli_args = args()
+    target = "."
+    json_mode = false
+    serve_mode = false
+    port = 8080
+    expect_port = false
+
+    for arg in cli_args {
+        if expect_port {
+            parsed = arg.to_int()
+            if parsed > 0 {
+                port = parsed
+            }
+            expect_port = false
+        } else if arg == "--help" or arg == "-h" {
+            print_usage()
+            exit(0)
+        } else if arg == "--json" {
+            json_mode = true
+        } else if arg == "--serve" {
+            serve_mode = true
+        } else if arg == "--port" {
+            expect_port = true
+        } else if arg.starts_with("--port=") {
+            port_str = arg.replace("--port=", "")
+            parsed = port_str.to_int()
+            if parsed > 0 {
+                port = parsed
+            }
+        } else if not arg.starts_with("-") {
+            target = arg
+        }
+    }
+
+    if serve_mode {
+        start_server(target, port)
+        return
+    }
+
+    start_ms = time.now_ms()
+    summary = scan_directory(target)
+    elapsed_ms = time.now_ms() - start_ms
+    rss_kb = get_rss_kb()
+
+    if json_mode {
+        print(summary_to_json(target, summary, elapsed_ms, rss_kb, ""))
+        return
+    }
+
+    lang_keys = summary.lang_counts.keys()
+    lang_keys.sort()
+    lang_sb = StringBuilder()
+    for i, lang in lang_keys {
+        if i > 0 {
+            lang_sb.push(", ")
+        }
+        count = summary.lang_counts[lang]
+        lang_sb.push("${lang}: ${count}")
+    }
+
+    print("KodeLens Scan Complete")
+    print("  Target:      ${target}")
+    print("  Files:       ${summary.files_json.len()}")
+    print("  Total LOC:   ${summary.total_loc}")
+    print("  Total TODOs: ${summary.total_todos}")
+    print("  Languages:   ${lang_sb.build()}")
+    print("  Scan Time:   ${elapsed_ms} ms")
+    print("  Peak RSS:    ${rss_kb} KB")
+}
+
+main()
