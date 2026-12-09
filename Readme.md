@@ -1,4 +1,5 @@
 # KodeLens
+![Built with Kode]([[https://ecocee.in/kode/built-with-kode.s)g]](https://kode.ecocee.in/showcase)
 
 A portable, single-binary codebase scanner, visual dependency X-Ray, and context-aware AI architect written in [**Kode**](https://github.com/ecocee/Kode) — Ecocee's statically typed, concurrency-first compiled language.
 
